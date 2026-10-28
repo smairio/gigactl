@@ -102,6 +102,14 @@ def unit_values(rel: str, key: str) -> list[str]:
             re.finditer(rf"^{key}=(.*)$", text(rel), re.MULTILINE)]
 
 
+def daemon_lock_path() -> str:
+    """The EC lock every writer takes, as the daemon declares it."""
+    match = re.search(r'^LOCK_PATH = "([^"]+)"$', text("daemon/gigactld/ec.py"),
+                      re.MULTILINE)
+    assert match, "daemon/gigactld/ec.py should declare LOCK_PATH"
+    return match.group(1)
+
+
 def control_text() -> str:
     """debian/control as dpkg reads it: comment lines removed.
 

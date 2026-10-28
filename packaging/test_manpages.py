@@ -15,8 +15,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from conftest import (ROOT, changelog_version, installed_files, long_options,
-                      manpages, rendered, shell_subcommands, text)
+from conftest import (ROOT, changelog_version, daemon_lock_path, installed_files,
+                      long_options, manpages, rendered, shell_subcommands, text)
 
 # tool -> (man page, the section a page for that kind of command belongs in)
 DOCUMENTED = {
@@ -147,6 +147,16 @@ def test_the_hardware_override_is_documented(tool):
     page, _section = DOCUMENTED[tool]
     assert f"{tool.upper()}_UNSAFE" in text(page)
     assert ".SH ENVIRONMENT" in text(page)
+
+
+@pytest.mark.parametrize("tool", ["gfan", "gkbd", "gigactld"])
+def test_the_ec_lock_is_documented_where_it_is(tool):
+    """FILES is where an admin looks for the lock when something holds it. It
+    has moved once (out of /run/lock, which any user may enter); a page left
+    behind would send them to a file nothing takes any more."""
+    body = rendered(DOCUMENTED[tool][0])
+    assert daemon_lock_path() in body
+    assert "/run/lock" not in body
 
 
 @pytest.mark.parametrize("tool", ["gfan", "gkbd"])

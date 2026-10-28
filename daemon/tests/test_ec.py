@@ -2,12 +2,17 @@
 against a temp file. The /dev/port backend is driven against an emulated EC
 port file below; its real-hardware timing remains unverified."""
 import fcntl
+import os
+import stat
+import threading
+import time
 from unittest.mock import patch
 
 import pytest
 
-from gigactld.ec import (AcpiEcBackend, DevPortBackend, EcError, EcNotWritable,
-                         EcSysBackend, EmbeddedController, default_backend)
+from gigactld.ec import (AcpiEcBackend, DevPortBackend, EcError,
+                         EcLockUnavailable, EcNotWritable, EcSysBackend,
+                         EmbeddedController, default_backend)
 
 
 class FakePortFile:
@@ -184,10 +189,16 @@ def test_default_backend_falls_back_to_ec_sys(tmp_path, monkeypatch):
     assert default_backend().name == "ec_sys"
 
 
+def _lock(tmp_path):
+    """Where a test's lock goes: a directory of its own, the way the real one
+    has /run/gigactl to itself. Not created here — taking the lock does that."""
+    return tmp_path / "run" / "ec.lock"
+
+
 def test_controller_read_u8_via_backend(tmp_path):
     io = _fill(tmp_path / "io")
     ec = EmbeddedController(backend=_ecsys(io, tmp_path),
-                            lock_path=str(tmp_path / "lock"))
+                            lock_path=str(_lock(tmp_path)))
     with ec.transaction():
         assert ec.read_u8(0x0A) == 0x0A
 
@@ -198,13 +209,13 @@ def test_controller_read_u16_be_is_high_byte_first(tmp_path):
 
     io = _fill(tmp_path / "io", setup)
     ec = EmbeddedController(backend=_ecsys(io, tmp_path),
-                            lock_path=str(tmp_path / "lock"))
+                            lock_path=str(_lock(tmp_path)))
     assert ec.read_u16_be(0xD0, 0xD1) == 0x036C
 
 
 def test_transaction_takes_an_exclusive_lock(tmp_path):
     io = _fill(tmp_path / "io")
-    lock = tmp_path / "lock"
+    lock = _lock(tmp_path)
     ec = EmbeddedController(backend=_ecsys(io, tmp_path), lock_path=str(lock))
     with ec.transaction():
         # while the transaction holds LOCK_EX, a non-blocking grab must fail
@@ -216,6 +227,245 @@ def test_transaction_takes_an_exclusive_lock(tmp_path):
             except BlockingIOError:
                 got = False
     assert got is False
+
+
+# --- only root may hold the lock ----------------------------------------------
+#
+# flock needs nothing but an open file, and a file opened read-only will do. The
+# lock used to be /run/lock/gigactl-ec.lock, which any user could open, so any
+# user could hold it for ever: `flock /run/lock/gigactl-ec.lock sleep infinity`.
+# The daemon's next transaction then waited on it with the fans wherever they
+# were: no telemetry, no fan curve, no failsafe, no D-Bus answers. Now the lock
+# lives in a directory only its owner can enter, and every transaction checks
+# that before trusting it. These tests run as an ordinary user, who stands in
+# for root: the rule is "owned by whoever we run as, and closed to everybody
+# else", and in production whoever we run as is root.
+
+def _controller(tmp_path, **kw):
+    """A controller on a register file in tmp_path, with no write_support
+    parameter to consult (so it writes on any machine)."""
+    io = _fill(tmp_path / "io")
+    backend = _ecsys(io, tmp_path)
+    return EmbeddedController(backend=backend, lock_path=str(_lock(tmp_path)), **kw)
+
+
+def _hold(lock):
+    """Hold the lock the way another program would: its own open file and its
+    own flock. Opened read-only, because that is all flock needs."""
+    holder = open(lock)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    return holder
+
+
+def _attempt(ec):
+    """One transaction: None if its body ran, else the EcError it raised."""
+    try:
+        with ec.transaction():
+            return None
+    except EcError as exc:
+        return exc
+
+
+def _within(seconds, fn):
+    """fn()'s result, or a failure if it is still running after ``seconds``.
+    A transaction that would wait for ever then fails the test instead of
+    hanging the suite: the caller lets go of the lock, and the thread ends."""
+    result = []
+    worker = threading.Thread(target=lambda: result.append(fn()), daemon=True)
+    worker.start()
+    worker.join(seconds)
+    assert not worker.is_alive(), f"still waiting for the lock after {seconds}s"
+    return result[0]
+
+
+def test_the_lock_directory_is_made_for_its_owner_alone(tmp_path):
+    """Made with no access for anyone else, the way the unit's
+    RuntimeDirectoryMode=0700 makes /run/gigactl."""
+    ec = _controller(tmp_path)
+    with ec.transaction():
+        pass
+    lock = _lock(tmp_path)
+    folder = os.lstat(lock.parent)
+    assert stat.S_ISDIR(folder.st_mode) and folder.st_uid == os.geteuid()
+    assert stat.S_IMODE(folder.st_mode) & 0o077 == 0, oct(folder.st_mode)
+    made = os.lstat(lock)
+    assert stat.S_ISREG(made.st_mode) and made.st_uid == os.geteuid()
+    assert stat.S_IMODE(made.st_mode) == 0o600, oct(made.st_mode)
+
+
+@pytest.mark.parametrize("mode", [0o1777, 0o755, 0o711, 0o770], ids=oct)
+def test_a_lock_directory_other_users_can_reach_is_refused(tmp_path, mode):
+    """1777 is /run/lock itself. Any group or other bit is enough to refuse:
+    search alone lets a user open a lock file whose own mode allows it."""
+    lock = _lock(tmp_path)
+    lock.parent.mkdir()
+    lock.parent.chmod(mode)
+    ec = _controller(tmp_path)
+    with pytest.raises(EcLockUnavailable) as refused:
+        with ec.transaction():
+            pytest.fail("the EC was reached under a lock others can hold")
+    message = str(refused.value)
+    assert str(lock.parent) in message
+    assert f"sudo rm -r {lock.parent}" in message, "say how to fix it"
+    assert not lock.exists(), "nothing may be made in a directory others can reach"
+
+
+def test_a_lock_that_is_a_symbolic_link_is_refused(tmp_path):
+    """Opened with O_NOFOLLOW: following a link would let it aim a root
+    process at any file on the system."""
+    lock = _lock(tmp_path)
+    lock.parent.mkdir(mode=0o700)
+    victim = tmp_path / "victim"
+    lock.symlink_to(victim)
+    ec = _controller(tmp_path)
+    with pytest.raises(EcLockUnavailable, match="symbolic link"):
+        with ec.transaction():
+            pytest.fail("the EC was reached through a linked lock")
+    assert not victim.exists(), "the link was followed"
+
+
+def test_a_lock_directory_that_is_a_symbolic_link_is_refused(tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o700)
+    _lock(tmp_path).parent.symlink_to(elsewhere)
+    ec = _controller(tmp_path)
+    with pytest.raises(EcLockUnavailable, match="is not a plain folder"):
+        with ec.transaction():
+            pytest.fail("the EC was reached through a linked lock directory")
+    assert not (elsewhere / "ec.lock").exists(), "the link was followed"
+
+
+# A folder that is really someone else's: root's, seen by the ordinary user
+# these tests run as. Nothing is made in it; the lock is refused first.
+SOMEONE_ELSES = "/usr"
+
+
+@pytest.mark.skipif(os.stat(SOMEONE_ELSES).st_uid == os.geteuid(),
+                    reason=f"needs {SOMEONE_ELSES} to belong to another user")
+def test_a_lock_directory_that_belongs_to_another_user_is_refused(tmp_path):
+    """Its owner could open the lock, and hold it."""
+    ec = EmbeddedController(backend=_ecsys(_fill(tmp_path / "io"), tmp_path),
+                            lock_path=f"{SOMEONE_ELSES}/ec.lock")
+    with pytest.raises(EcLockUnavailable, match="belongs to another user"):
+        with ec.transaction():
+            pytest.fail("the EC was reached under a lock another user owns")
+
+
+@pytest.mark.parametrize("make", [os.mkdir, os.mkfifo], ids=["folder", "fifo"])
+def test_a_lock_that_is_not_a_plain_file_is_refused(tmp_path, make):
+    lock = _lock(tmp_path)
+    lock.parent.mkdir(mode=0o700)
+    make(lock)
+    ec = _controller(tmp_path)
+    with pytest.raises(EcLockUnavailable, match="is not a plain file"):
+        with ec.transaction():
+            pytest.fail("the EC was reached under a lock that is not a file")
+
+
+def test_a_lock_file_that_belongs_to_another_user_is_refused(tmp_path, monkeypatch):
+    """Only the directory's owner can put a file in it, so a lock file owned by
+    anyone else means something is wrong, and trusting it would let that user
+    hold the lock. Changing a file's owner needs root, so the test fakes the
+    owner the lock file reports; the directory is real."""
+    lock = _lock(tmp_path)
+    lock.parent.mkdir(mode=0o700)
+    lock.touch(mode=0o600)
+    lock_inode = lock.stat().st_ino
+    real_fstat = os.fstat
+
+    def fstat(fd):
+        st = real_fstat(fd)
+        if st.st_ino != lock_inode:
+            return st
+        fields = list(st)
+        fields[stat.ST_UID] = os.geteuid() + 1
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(os, "fstat", fstat)
+    ec = _controller(tmp_path)
+    with pytest.raises(EcLockUnavailable, match="another user"):
+        with ec.transaction():
+            pytest.fail("the EC was reached under a lock another user owns")
+
+
+def test_a_held_lock_is_given_up_on_not_waited_for_for_ever(tmp_path):
+    """The daemon has one thread. An endless wait stops the telemetry, the fan
+    curve, the failsafe and every D-Bus answer at once."""
+    ec = _controller(tmp_path)
+    assert _attempt(ec) is None
+    holder = _hold(_lock(tmp_path))
+    try:
+        outcome = _within(15, lambda: _attempt(ec))
+    finally:
+        holder.close()
+    assert isinstance(outcome, EcLockUnavailable), outcome
+    assert "sudo lslocks" in str(outcome), "say how to find who holds it"
+
+
+def test_the_wait_for_a_held_lock_is_as_long_as_asked(tmp_path):
+    ec = _controller(tmp_path, lock_wait_s=0.2)
+    assert _attempt(ec) is None
+    holder = _hold(_lock(tmp_path))
+    try:
+        start = time.monotonic()
+        outcome = _attempt(ec)
+        waited = time.monotonic() - start
+    finally:
+        holder.close()
+    assert isinstance(outcome, EcLockUnavailable), outcome
+    assert 0.2 <= waited < 2, waited
+
+
+def test_a_holder_that_lets_go_in_time_is_waited_for(tmp_path):
+    """A wait, not a refusal: two root writers taking turns is what the lock
+    is for."""
+    ec = _controller(tmp_path, lock_wait_s=10)
+    assert _attempt(ec) is None
+    holder = _hold(_lock(tmp_path))
+    threading.Timer(0.3, holder.close).start()
+    assert _within(15, lambda: _attempt(ec)) is None
+
+
+def test_a_lock_fault_is_remembered_until_the_lock_is_taken_again(tmp_path):
+    """The daemon reports it in EcStatus, which must clear by itself once the
+    other program lets go, with no restart."""
+    ec = _controller(tmp_path, lock_wait_s=0.2)
+    assert _attempt(ec) is None
+    assert ec.lock_fault() is None
+    holder = _hold(_lock(tmp_path))
+    try:
+        outcome = _attempt(ec)
+        assert ec.lock_fault() == str(outcome)
+    finally:
+        holder.close()
+    assert _attempt(ec) is None
+    assert ec.lock_fault() is None
+
+
+def test_a_refused_lock_is_remembered_too(tmp_path):
+    lock = _lock(tmp_path)
+    lock.parent.mkdir()
+    lock.parent.chmod(0o755)
+    ec = _controller(tmp_path)
+    outcome = _attempt(ec)
+    assert isinstance(outcome, EcLockUnavailable)
+    assert ec.lock_fault() == str(outcome)
+
+
+def test_the_lock_is_let_go_after_a_transaction(tmp_path):
+    ec = _controller(tmp_path)
+    assert _attempt(ec) is None
+    with open(_lock(tmp_path)) as probe:
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)  # raises if still held
+
+
+def test_the_lock_is_let_go_when_a_transaction_fails(tmp_path):
+    ec = _controller(tmp_path)
+    with pytest.raises(RuntimeError):
+        with ec.transaction():
+            raise RuntimeError("an EC command failed half way")
+    with open(_lock(tmp_path)) as probe:
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)  # raises if still held
 
 
 # --- a read-only ec_sys (#25) -----------------------------------------------

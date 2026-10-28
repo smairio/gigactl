@@ -193,6 +193,18 @@ def test_a_direct_write_waits_for_whoever_holds_the_ec_lock(sandbox):
     assert sandbox.ec_writes == []
 
 
+def test_a_lock_folder_other_users_can_reach_is_refused(sandbox):
+    """gkbd takes the lock through the same lib as gfan, and refuses the same
+    way: a lock anyone can open is one anyone can hold for ever."""
+    sandbox.lock.parent.mkdir()
+    sandbox.lock.parent.chmod(0o1777)
+    result = sandbox.run("gkbd", "red", daemon=False)
+    assert result.returncode != 0
+    assert f"sudo rm -r {sandbox.lock.parent}" in result.output
+    assert sandbox.ec_writes == []
+    assert not _state_file(sandbox).exists(), "nothing was set, so nothing is saved"
+
+
 def test_status_warns_when_the_daemon_cannot_drive_the_ec(sandbox):
     """The backlight fails the same way the fans do, and for the same reason."""
     sandbox.props["EcStatus"] = (

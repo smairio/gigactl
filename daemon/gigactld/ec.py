@@ -28,14 +28,25 @@ machine onto it would trade a clear problem for an obscure one.
 
 Every logical operation runs inside :meth:`EmbeddedController.transaction`,
 which holds an flock so a multi-write doorbell sequence stays atomic. That lock
-is the serialization point every EC writer is meant to take; once the CLI is
-reworked to share it (ticket #17), the daemon and a direct-write fallback can no
-longer interleave. Today only the daemon takes it.
+is the serialization point every EC writer takes: the daemon, and gfan and gkbd
+when they write the EC directly (gigactl-cli-lib.sh takes the same path).
+
+Only root may hold it. flock needs nothing but an open file, and one opened
+read-only will do, so a lock any user can open is a lock any user can hold for
+ever — and the daemon, which has one thread, would wait on it with the fans
+wherever they were: no telemetry, no fan curve, no failsafe. So the lock lives
+in a folder only root can enter, and every transaction checks that before it
+trusts the lock. The wait is bounded as well: a transaction gives up after
+``LOCK_WAIT_S`` and says why, and :meth:`EmbeddedController.lock_fault` goes on
+saying so until the lock is taken again.
 """
 from __future__ import annotations
 
+import errno
 import fcntl
 import os
+import stat
+import time
 from contextlib import contextmanager
 from typing import Iterator, Protocol
 
@@ -46,7 +57,16 @@ EC_ACPI_DEV = "/dev/ec"
 # The kernel publishes whether ec_sys will accept writes, so the daemon can ask
 # instead of discovering it by having a write refused (#25).
 EC_SYS_WRITE_SUPPORT = "/sys/module/ec_sys/parameters/write_support"
-LOCK_PATH = "/run/lock/gigactl-ec.lock"
+# The lock every EC writer takes; gigactl-cli-lib.sh's LOCK names the same path.
+# Its folder is the unit's RuntimeDirectory=, which systemd makes for root alone
+# (mode 0700) — and which _open_lock makes the same way when it is missing.
+LOCK_PATH = "/run/gigactl/ec.lock"
+# How long a transaction waits for another holder of the lock. Our own
+# transactions take milliseconds, so a holder that keeps it for seconds is not
+# one of them; and every second spent waiting is a second the daemon answers
+# nobody.
+LOCK_WAIT_S = 2.0
+_LOCK_POLL_S = 0.05
 
 # The kernel's lockdown mode, active one in brackets: "none [integrity]
 # confidentiality". Secure Boot turns it on.
@@ -81,6 +101,14 @@ class EcNotWritable(EcError):
 
     Distinct from a failed write: nothing was attempted, the cause is known,
     and the message says what to do about it.
+    """
+
+
+class EcLockUnavailable(EcError):
+    """The EC lock could not be taken, so the EC was not touched at all.
+
+    Either another program held it for longer than we wait, or it is not a lock
+    only we could hold. The message says which, and what to do about it.
     """
 
 
@@ -283,26 +311,134 @@ def default_backend() -> EcBackend:
     return DevPortBackend()
 
 
+def _held(path: str) -> str:
+    return (f"another program is holding the EC lock {path}. "
+            "Run 'sudo lslocks' to see which one.")
+
+
+def _unsafe(path: str, why: str) -> EcLockUnavailable:
+    folder = os.path.dirname(path)
+    return EcLockUnavailable(
+        f"the EC lock {path} is not safe to use: {why}. Remove the folder with "
+        f"'sudo rm -r {folder}'; it is made again, safely, on the next try.")
+
+
+def _open_lock(path: str) -> int:
+    """Open the lock file, making it and its folder if need be, and refuse it
+    unless nobody but us could open it.
+
+    The folder must belong to whoever we run as (root, in production) and be
+    closed to everyone else. Then nobody else can open the lock, or put
+    anything in its place, and nothing can change in there between these checks
+    and the open. The checks on the file itself catch a mistake made as root.
+    """
+    folder = os.path.dirname(path) or "."
+    me = os.geteuid()
+    try:
+        os.mkdir(folder, 0o700)
+    except FileExistsError:
+        pass  # whatever is there is judged below
+    except OSError as exc:
+        raise EcLockUnavailable(
+            f"cannot make the EC lock folder {folder}: {exc.strerror}") from exc
+    try:
+        st = os.lstat(folder)
+    except OSError as exc:
+        raise EcLockUnavailable(
+            f"cannot check the EC lock folder {folder}: {exc.strerror}") from exc
+    if not stat.S_ISDIR(st.st_mode):
+        raise _unsafe(path, f"{folder} is not a plain folder")
+    if st.st_uid != me:
+        raise _unsafe(path, f"{folder} belongs to another user")
+    if st.st_mode & 0o077:
+        raise _unsafe(path, f"other users can open {folder}")
+
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise _unsafe(path, "it is a symbolic link") from exc
+        if exc.errno == errno.EISDIR:
+            raise _unsafe(path, "it is not a plain file") from exc
+        raise EcLockUnavailable(
+            f"cannot open the EC lock {path}: {exc.strerror}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise _unsafe(path, "it is not a plain file")
+        if st.st_uid != me:
+            raise _unsafe(path, "it belongs to another user")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _flock_within(fd: int, path: str, wait_s: float) -> None:
+    """Take the lock on ``fd``, waiting at most ``wait_s`` for its holder.
+
+    Polled rather than blocking: flock(2) has no timeout of its own.
+    """
+    deadline = time.monotonic() + wait_s
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise EcLockUnavailable(_held(path)) from None
+            time.sleep(min(_LOCK_POLL_S, left))
+
+
 class EmbeddedController:
     """The single EC gateway. All reads/writes go through one instance."""
 
     def __init__(self, backend: EcBackend | None = None,
-                 lock_path: str = LOCK_PATH) -> None:
+                 lock_path: str = LOCK_PATH,
+                 lock_wait_s: float = LOCK_WAIT_S) -> None:
         self.backend = backend or default_backend()
         self.lock_path = lock_path
+        self.lock_wait_s = lock_wait_s
+        self._lock_fault: str | None = None
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
-        """Hold an exclusive advisory lock for the duration of a transaction."""
-        parent = os.path.dirname(self.lock_path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        with open(self.lock_path, "w") as lf:
-            fcntl.flock(lf, fcntl.LOCK_EX)
+        """Hold the EC lock, exclusively, for the duration of a transaction.
+
+        Raises :class:`EcLockUnavailable`, having touched nothing, when the
+        lock is not one only we could hold, or when another program keeps it
+        for longer than ``lock_wait_s``.
+        """
+        fd = self._take_lock()
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def _take_lock(self) -> int:
+        try:
+            fd = _open_lock(self.lock_path)
             try:
-                yield
-            finally:
-                fcntl.flock(lf, fcntl.LOCK_UN)
+                _flock_within(fd, self.lock_path, self.lock_wait_s)
+            except BaseException:
+                os.close(fd)
+                raise
+        except EcLockUnavailable as exc:
+            self._lock_fault = str(exc)
+            raise
+        self._lock_fault = None
+        return fd
+
+    def lock_fault(self) -> str | None:
+        """Why the last attempt to take the lock failed, or None if it worked.
+
+        Kept until the lock is next taken, so a status built from it clears by
+        itself once the other program lets go. Asking costs nothing.
+        """
+        return self._lock_fault
 
     def read_u8(self, offset: int) -> int:
         return self.backend.read(offset)

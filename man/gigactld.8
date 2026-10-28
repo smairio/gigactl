@@ -151,12 +151,23 @@ and
 .B control-cpu
 actions and their defaults.
 .TP
-.I /run/lock/gigactl-ec.lock
+.I /run/gigactl/ec.lock
 Held for the duration of each controller transaction, and taken by
 .BR gfan (1)
 and
 .BR gkbd (1)
-when they write the controller directly.
+when they write the controller directly. Its folder,
+.IR /run/gigactl ,
+is made by the unit, and only root can enter it: a lock any user could open is
+one any user could hold for ever. A lock other users could reach, a symbolic
+link, or a file owned by another user is refused, and
+.B EcStatus
+says how to fix it. The daemon waits up to two seconds for another holder of
+the lock; then that request fails,
+.B EcStatus
+names the lock, and the next poll tries again.
+.B sudo lslocks
+shows which program holds it.
 .SH EXIT STATUS
 Exits 1 if the Embedded Controller cannot be opened, and 0 on a clean shutdown or
 after

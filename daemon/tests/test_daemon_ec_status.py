@@ -154,6 +154,74 @@ def test_a_read_only_ec_outranks_a_generic_write_failure(make_daemon):
     assert "modprobe" in _get(d, "EcStatus").get_string()
 
 
+# --- an EC lock the daemon cannot take ----------------------------------------
+#
+# A transaction no longer waits for ever on a lock someone else holds
+# (gigactld/ec.py): it gives up after a short wait, so the daemon keeps
+# answering and keeps trying. EcStatus is where it says what is in the way.
+
+HELD = ("another program is holding the EC lock /run/gigactl/ec.lock. "
+        "Run 'sudo lslocks' to see which one.")
+
+
+def test_a_held_lock_is_named_in_ec_status(make_daemon):
+    """Even with the fans on firmware, where a failed read alone is not
+    announced: this failure has a cause the user can look up, and without it
+    the window would show frozen numbers and no reason."""
+    d = make_daemon()  # a fresh daemon is on firmware
+    d.ec.locked_out = HELD
+    d._tick()
+    assert _get(d, "EcStatus").get_string() == HELD
+    assert _announced(d, "EcStatus") == HELD
+
+
+def test_ec_status_clears_once_the_lock_is_free(make_daemon):
+    d = make_daemon()
+    d.ec.locked_out = HELD
+    d._tick()
+    d.ec.locked_out = None
+    d._tick()
+    assert _get(d, "EcStatus").get_string() == ""
+    assert _announced(d, "EcStatus") == ""
+
+
+def test_a_held_lock_outranks_the_failsafe_story(make_daemon):
+    """The failsafe still trips, and still cannot hand the fans back while the
+    lock is held. The lock is the reason, and the thing a user can act on."""
+    d = _driving(make_daemon)
+    d.ec.locked_out = HELD
+    for _ in range(d.FAILSAFE_AFTER_TICKS):
+        d._tick()
+    assert d.engine.profile == "firmware", "the failsafe trips all the same"
+    assert _get(d, "EcStatus").get_string() == HELD
+
+
+def test_a_held_lock_outranks_a_read_only_ec(make_daemon):
+    """While the lock is held nothing reaches the EC at all, reads included,
+    so it is the first thing to fix; the read-only advice follows once it is."""
+    d = make_daemon()
+    d.ec.unwritable = ec.READ_ONLY_REASON
+    d.ec.locked_out = HELD
+    assert _get(d, "EcStatus").get_string() == HELD
+
+
+def test_a_held_lock_is_logged_once_not_every_tick(make_daemon, capsys):
+    """It is in EcStatus, which is logged when it changes. A line per tick on
+    top would bury the journal and say nothing new."""
+    d = _driving(make_daemon)
+    d.ec.locked_out = HELD
+    for _ in range(5):
+        d._tick()
+    assert capsys.readouterr().out.count("lslocks") == 1
+
+
+def test_a_request_made_while_the_lock_is_held_says_why(make_daemon):
+    d = make_daemon()
+    d.ec.locked_out = HELD
+    inv = _call(d, "SetFanDuty", "(uu)", (0, 70))
+    assert inv.error is not None and HELD in inv.error[1], inv.error
+
+
 def test_choosing_a_profile_fails_out_loud_when_it_cannot_be_applied(make_daemon):
     """The periodic tick swallows a write failure on purpose, because it will
     meet the same one in two seconds. A user's own request must not: reporting

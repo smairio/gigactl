@@ -154,7 +154,9 @@ class Sandbox:
         self.bin.mkdir()
         self.state_dir = tmp_path / "state"
         self.state_dir.mkdir()
-        self.lock = tmp_path / "gigactl-ec.lock"
+        # A folder of its own, as /run/gigactl is for the real lock. Not made
+        # here: taking the lock makes it, and tests check how.
+        self.lock = tmp_path / "gigactl" / "ec.lock"
         self.props = dict(DEFAULT_PROPS)
         for name, body in (("busctl", _BUSCTL), ("ec_probe", _EC_PROBE),
                            ("id", _ID), ("sudo", _SUDO)):
@@ -252,6 +254,7 @@ class Sandbox:
 
     def hold_lock(self):
         """Hold the EC lock the way a concurrent invocation would."""
+        self.lock.parent.mkdir(mode=0o700, exist_ok=True)
         return subprocess.Popen(["flock", "-x", str(self.lock), "sleep", "60"])
 
 

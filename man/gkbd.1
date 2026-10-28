@@ -49,7 +49,7 @@ drives the controller itself, keeps its own saved state in
 and re\-runs itself under
 .BR sudo (8).
 Concurrent invocations serialise on
-.IR /run/lock/gigactl\-ec.lock .
+.IR /run/gigactl/ec.lock .
 This mode needs the
 .B ec_probe
 utility from nbfc\-linux.
@@ -128,12 +128,14 @@ Colour and brightness saved by direct mode. Not used, and not written, while the
 daemon is running \(em it keeps its own state in
 .IR /var/lib/gigactl/state.json .
 .TP
-.I /run/lock/gigactl\-ec.lock
+.I /run/gigactl/ec.lock
 Serialises Embedded Controller access between
 .BR gkbd ,
 .BR gfan (1)
 and
 .BR gigactld (8).
+Only root can enter its folder, so no other user can hold the lock; a lock
+anyone else could reach is refused, with the command that fixes it.
 .SH NOTES
 Verified on the Gigabyte G6 KF. Other G5, G6 and G7 models are expected to
 work \(em they are the same Clevo\-ODM platform \(em and print a notice saying

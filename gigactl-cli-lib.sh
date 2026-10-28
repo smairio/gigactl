@@ -13,8 +13,9 @@ IFACE=$BUS.Control
 
 # Overridable only so cli/ can exercise both modes as an ordinary user in a tmp
 # directory; the defaults are the real locations. LOCK is the same path the
-# daemon's ec.py takes — a different one would serialise nothing.
-LOCK=${GIGACTL_EC_LOCK:-/run/lock/gigactl-ec.lock}
+# daemon's ec.py takes — a different one would serialise nothing. Its folder is
+# for root alone; see lock_ec.
+LOCK=${GIGACTL_EC_LOCK:-/run/gigactl/ec.lock}
 LOCK_WAIT=${GIGACTL_LOCK_WAIT:-10}
 
 die() { echo "$TOOL: $*" >&2; exit 1; }
@@ -96,8 +97,38 @@ warn_if_ec_stuck() {
 # Hold the daemon's own EC lock for a whole write-and-verify sequence, so
 # concurrent direct invocations serialise instead of interleaving three-write
 # mailbox commands.
+#
+# Only root may hold it. flock needs nothing but an open file, so a lock any
+# user can open is a lock any user can hold for ever, and the daemon would wait
+# on it with the fans wherever they were. So the folder is made for root alone,
+# as the daemon's unit makes it, and anything else found there is refused. In a
+# folder only we can write, nothing changes between these checks and the open;
+# the checks on the file itself catch a mistake made as root.
 lock_ec() {
-  exec 9>"$LOCK" || die "cannot open the EC lock $LOCK"
+  local dir=${LOCK%/*} mode
+  mkdir -m 0700 "$dir" 2>/dev/null || true   # already there: judged below
+  if [ -L "$dir" ] || [ ! -d "$dir" ]; then
+    unsafe_lock "$dir is not a plain folder"
+  fi
+  [ -O "$dir" ] || unsafe_lock "$dir belongs to another user"
+  mode=$(stat -c %a "$dir") || die "cannot check the EC lock folder $dir"
+  if (( 8#$mode & 8#077 )); then
+    unsafe_lock "other users can open $dir"
+  fi
+  if [ -L "$LOCK" ]; then
+    unsafe_lock "it is a symbolic link"
+  fi
+  if [ -e "$LOCK" ] && [ ! -f "$LOCK" ]; then
+    unsafe_lock "it is not a plain file"
+  fi
+  exec 9>>"$LOCK" || die "cannot open the EC lock $LOCK"
+  # /dev/fd/9 is the file just opened, whatever the path names by now.
+  [ -O /dev/fd/9 ] || unsafe_lock "it belongs to another user"
   flock -w "$LOCK_WAIT" 9 || \
     die "another gigactl EC writer is holding the lock $LOCK — try again."
+}
+
+# The same sentence the daemon puts in EcStatus for a lock it will not trust.
+unsafe_lock() {
+  die "the EC lock $LOCK is not safe to use: $1. Remove the folder with 'sudo rm -r ${LOCK%/*}'; it is made again, safely, on the next try."
 }

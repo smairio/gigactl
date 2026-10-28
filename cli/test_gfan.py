@@ -8,6 +8,10 @@ ec_probe log is *empty*, not merely that the D-Bus call happened.
 """
 from __future__ import annotations
 
+import os
+import stat
+
+import pytest
 from conftest import source_text
 
 DOORBELL = (0xF8, 0xC1)
@@ -198,7 +202,7 @@ def test_an_unprivileged_direct_invocation_re_execs_under_sudo(sandbox):
 
 def test_a_direct_write_waits_for_whoever_holds_the_ec_lock(sandbox):
     """Two concurrent direct-mode invocations must not interleave their mailbox
-    sequences. gfan takes the same /run/lock/gigactl-ec.lock the daemon takes, so
+    sequences. gfan takes the same /run/gigactl/ec.lock the daemon takes, so
     the second one waits — and says so rather than corrupting the first."""
     holder = sandbox.hold_lock()
     try:
@@ -222,13 +226,94 @@ def test_a_direct_write_proceeds_once_the_lock_is_free(sandbox):
 def test_the_lock_is_the_one_the_daemon_takes():
     """A different path would serialise nothing. The lock lives once, in the
     shared lib, and both scripts source that lib rather than carrying copies."""
-    assert 'LOCK_PATH = "/run/lock/gigactl-ec.lock"' in \
+    assert 'LOCK_PATH = "/run/gigactl/ec.lock"' in \
         source_text("daemon/gigactld/ec.py")
-    assert "/run/lock/gigactl-ec.lock" in source_text("gigactl-cli-lib.sh")
+    assert "LOCK=${GIGACTL_EC_LOCK:-/run/gigactl/ec.lock}" in \
+        source_text("gigactl-cli-lib.sh")
     for tool in ("gfan", "gkbd"):
         body = source_text(tool)
         assert "gigactl-cli-lib.sh" in body, tool
-        assert "/run/lock/" not in body, f"{tool} carries its own lock path"
+        assert "/run/gigactl" not in body and "/run/lock/" not in body, \
+            f"{tool} carries its own lock path"
+
+
+# --- only root may hold the lock ---------------------------------------------
+#
+# flock needs only an open file, and one opened read-only will do. The lock
+# used to sit in /run/lock, which anyone may enter, so anyone could hold it for
+# ever and the daemon would wait on it with the fans wherever they were. Direct
+# mode runs as root and makes the lock's folder for root alone, the way the
+# daemon's unit does; it refuses a lock anybody else could reach. In this
+# sandbox the test user stands in for root.
+
+def test_direct_mode_makes_the_lock_folder_for_root_alone(sandbox):
+    result = sandbox.run("gfan", "70", daemon=False)
+    assert result.returncode == 0, result.output
+    folder = sandbox.lock.parent.lstat()
+    assert stat.S_ISDIR(folder.st_mode)
+    assert stat.S_IMODE(folder.st_mode) & 0o077 == 0, oct(folder.st_mode)
+    assert sandbox.lock.is_file() and not sandbox.lock.is_symlink()
+
+
+@pytest.mark.parametrize("mode", [0o1777, 0o755, 0o711], ids=oct)
+def test_a_lock_folder_other_users_can_reach_is_refused(sandbox, mode):
+    """1777 is /run/lock itself. Search alone is enough to open a lock file
+    whose own mode allows it, so any group or other bit is refused."""
+    sandbox.lock.parent.mkdir()
+    sandbox.lock.parent.chmod(mode)
+    result = sandbox.run("gfan", "70", daemon=False)
+    assert result.returncode != 0
+    assert f"sudo rm -r {sandbox.lock.parent}" in result.output, "say how to fix it"
+    assert sandbox.ec_writes == []
+    assert not sandbox.lock.exists()
+
+
+def test_a_lock_that_is_a_symbolic_link_is_refused(sandbox):
+    """A root shell opening `9>>link` would write wherever the link points."""
+    sandbox.lock.parent.mkdir(mode=0o700)
+    victim = sandbox.dir / "victim"
+    sandbox.lock.symlink_to(victim)
+    result = sandbox.run("gfan", "70", daemon=False)
+    assert result.returncode != 0
+    assert "symbolic link" in result.output
+    assert not victim.exists(), "the link was followed"
+    assert sandbox.ec_writes == []
+
+
+def test_a_lock_folder_that_is_a_symbolic_link_is_refused(sandbox):
+    elsewhere = sandbox.dir / "elsewhere"
+    elsewhere.mkdir(mode=0o700)
+    sandbox.lock.parent.symlink_to(elsewhere)
+    result = sandbox.run("gfan", "70", daemon=False)
+    assert result.returncode != 0
+    assert "is not a plain folder" in result.output
+    assert not (elsewhere / "ec.lock").exists(), "the link was followed"
+    assert sandbox.ec_writes == []
+
+
+# A folder that is really someone else's: root's, seen by the ordinary user
+# this suite runs as. Nothing is made in it; the lock is refused first.
+SOMEONE_ELSES = "/usr"
+
+
+@pytest.mark.skipif(os.stat(SOMEONE_ELSES).st_uid == os.geteuid(),
+                    reason=f"needs {SOMEONE_ELSES} to belong to another user")
+def test_a_lock_folder_that_belongs_to_another_user_is_refused(sandbox):
+    """Its owner could open the lock, and hold it."""
+    result = sandbox.run("gfan", "70", daemon=False,
+                         extra_env={"GIGACTL_EC_LOCK": f"{SOMEONE_ELSES}/ec.lock"})
+    assert result.returncode != 0
+    assert "belongs to another user" in result.output
+    assert sandbox.ec_writes == []
+
+
+def test_a_lock_that_is_not_a_plain_file_is_refused(sandbox):
+    sandbox.lock.parent.mkdir(mode=0o700)
+    sandbox.lock.mkdir()
+    result = sandbox.run("gfan", "70", daemon=False)
+    assert result.returncode != 0
+    assert "not a plain file" in result.output
+    assert sandbox.ec_writes == []
 
 
 # --- telling the truth about an EC that will not budge (#25) -----------------
