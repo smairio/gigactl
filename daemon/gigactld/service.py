@@ -6,6 +6,7 @@ exposes fan-control methods (all gated by polkit).
 """
 from __future__ import annotations
 
+import copy
 import signal
 import time
 
@@ -158,10 +159,11 @@ class Daemon:
         self._tick_failures = 0
         self._failsafe_tripped = False
         self._failsafe_restored = False
-        # The fan choice a trip set aside (state.snapshot's fan part). A trip is
-        # a temporary handback, not the user's decision: saves keep this, and
+        # The user's fan choice (state.snapshot's fan part), set aside while a
+        # manual duty or a failsafe trip has the fans. Neither is the user's
+        # decision to restore after a restart: saves keep this instead, and
         # the user's next fan choice starts from it.
-        self._before_trip: dict | None = None
+        self._kept_choice: dict | None = None
 
     # --- lifecycle -----------------------------------------------------------
     def run(self) -> None:
@@ -427,8 +429,9 @@ class Daemon:
                 f"fan(s) {rejected} did not accept the duty; all reverted to firmware auto")
             return
         # manual is a transient override — stop the engine fighting it, but do
-        # NOT persist it; the last real profile stays saved and is restored on
-        # the next start/reboot.
+        # NOT persist it: the user's choice is kept aside, so it stays saved and
+        # is restored on the next start/reboot.
+        self._keep_choice()
         self.engine.set_manual()
         self._rearm_failsafe()
         self._notify_fan_state()
@@ -437,7 +440,7 @@ class Daemon:
     def _restore_firmware(self, sender, invocation) -> None:
         if not self._authorized(sender, invocation):
             return
-        self.engine.set_profile(curve.FIRMWARE)
+        self._choose(lambda engine: engine.set_profile(curve.FIRMWARE))
         for f in fans.FANS:
             fans.restore_auto(self.ec, f)
         # Only once the handback has landed: if the EC refused it, the error
@@ -511,14 +514,28 @@ class Daemon:
         self._failsafe_restored = False
         self._tick_failures = 0
         self._engine_fault = None
-        self._before_trip = None
 
-    def _resume_from_trip(self) -> None:
-        """Before the user's next fan choice after a trip, give the engine back
-        what the trip emptied, so that choice starts from where they were: a
-        custom curve, or the other fan's half of a split one, is not lost."""
-        if self._before_trip:
-            state.restore(self.engine, self._before_trip)
+    def _keep_choice(self) -> None:
+        """Set the user's fan choice aside before a manual duty or a trip
+        empties the engine. Only the first of them does: by the second, the
+        engine holds the manual duty or the trip's handback, not a choice."""
+        if self._kept_choice is None:
+            self._kept_choice = state.snapshot(self.engine)
+
+    def _choose(self, change) -> None:
+        """Make the user's next fan choice: ``change`` applied to the engine.
+        After a manual duty or a trip it starts from the choice kept aside, so
+        a custom curve, or the other fan's half of a split one, is not lost.
+        That happens on a copy, which becomes the engine only if the change is
+        accepted: a refused one leaves the manual duty or the trip in charge.
+        The new choice then replaces the kept one."""
+        engine = self.engine
+        if self._kept_choice:
+            engine = copy.deepcopy(engine)
+            state.restore(engine, self._kept_choice)
+        change(engine)
+        self.engine = engine
+        self._kept_choice = None
 
     def _note_tick_failure(self) -> None:
         """Count a failed tick; on the threshold, trip the failsafe.
@@ -535,7 +552,7 @@ class Daemon:
             return
         self._failsafe_tripped = True
         self._failsafe_restored = False
-        self._before_trip = state.snapshot(self.engine)
+        self._keep_choice()
         self.engine.set_profile(curve.FIRMWARE)
         self._notify_fan_state()
 
@@ -594,8 +611,8 @@ class Daemon:
     def _persist(self) -> None:
         try:
             data = state.snapshot(self.engine, self.keyboard, self._turbo_choice)
-            if self._before_trip:  # a trip is not the user's choice; keep theirs
-                data.update(self._before_trip)
+            if self._kept_choice:  # manual or a trip is not a choice; keep theirs
+                data.update(self._kept_choice)
             state.save(self.state_path, data)
         except Exception as exc:
             print(f"gigactld: could not persist state: {exc}", flush=True)
@@ -605,9 +622,8 @@ class Daemon:
         (name,) = params.unpack()
         if not self._authorized(sender, invocation):
             return
-        self._resume_from_trip()
         try:
-            self.engine.set_profile(name)
+            self._choose(lambda engine: engine.set_profile(name))
         except ValueError as exc:
             invocation.return_dbus_error(f"{_ERR}.InvalidArgs", str(exc))
             return
@@ -628,9 +644,8 @@ class Daemon:
         which, points, linked = params.unpack()
         if not self._authorized(sender, invocation):
             return
-        self._resume_from_trip()
         try:
-            self.engine.set_one_curve(which, points, linked)
+            self._choose(lambda engine: engine.set_one_curve(which, points, linked))
         except ValueError as exc:
             invocation.return_dbus_error(f"{_ERR}.InvalidArgs", str(exc))
             return
