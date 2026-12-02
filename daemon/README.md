@@ -9,7 +9,8 @@ and issue #7 for the API design.
 
 Ticket #12 — **daemon spine + live telemetry**. Implemented:
 
-- EC access layer (`ec_sys` backend, `/dev/port` fallback, flock transactions) — `ec.py`
+- EC access layer (`acpi_ec` and `ec_sys` backends, `/dev/port` fallback, flock
+  transactions) — `ec.py`
 - Telemetry decode (CPU/GPU temp, fan RPM, duty) — `telemetry.py`
 - D-Bus system service emitting a `Telemetry(uuuuuu)` signal every 2 s — `service.py`
 
