@@ -65,19 +65,32 @@ Hand both fans back to the laptop firmware's own curve and exit immediately. The
 unit runs this after the main process stops, including after a crash, so the fans
 can never be left frozen at a stale manual duty cycle.
 .SH EMBEDDED CONTROLLER ACCESS
-Two backends, chosen at startup. Preferred is the
+Three backends, chosen at startup. Preferred is
+.BR /dev/ec ,
+the character device registered by the out-of-tree
+.B acpi_ec
+module. It calls the kernel's own
+.B ec_read
+and
+.B ec_write
+helpers, which carry no lockdown check, so it is the only backend that can write
+on a machine with Secure Boot turned on.
+.PP
+Next is the
 .B ec_sys
 debugfs interface, where the kernel's own driver performs and serialises each
-transaction. The fallback is raw port I/O through
-.IR /dev/port ,
-which races the kernel driver and is used only when the module is unavailable.
+transaction. The package loads it with write support at boot. Secure Boot
+refuses that write support, so on those machines this module stays read-only.
 .PP
-The package therefore loads
-.B ec_sys
-with write support at boot, and the unit runs
+The last fallback is raw port I/O through
+.IR /dev/port ,
+which races the kernel driver and is used only when neither module is
+available. Secure Boot blocks it outright.
+.PP
+The unit runs
 .B modprobe
-before starting, so the preferred backend is present even on the first start
-after installation. Which one is in use is logged at startup.
+before starting, so the ec_sys backend is present even on the first start after
+installation. Which backend is in use is logged at startup.
 .SH D-BUS INTERFACE
 .B gigactld
 owns

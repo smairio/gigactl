@@ -133,6 +133,21 @@ The EC exposes a command mailbox on the standard ACPI EC ports. Commands are wri
 
 Both quirks cost real debugging time and are documented in full — register maps, byte orders, dead ends and all — in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
+## Secure Boot
+
+Secure Boot puts the kernel in lockdown. In that mode `ec_sys` cannot be loaded
+with write support at all — `write_support` is declared as a hardware module
+parameter, and the kernel refuses every value for it — and raw I/O through
+`/dev/port` is blocked. On such a machine neither of the built-in backends can
+write, so the fans and the keyboard stay under firmware control.
+
+The daemon also talks to `/dev/ec`, the character device registered by the
+out-of-tree [acpi_ec](https://github.com/saidsay-so/acpi_ec) module. That module
+calls the kernel's `ec_read()` and `ec_write()`, which carry no lockdown check,
+and it can be signed with a machine-owner key (MOK) so the firmware trusts it
+without turning Secure Boot off. Install it, reload the module and restart the
+daemon; the log line at startup names the backend that was chosen.
+
 ## Contributing
 
 Pull requests and hardware reports are welcome. [CONTRIBUTING.md](CONTRIBUTING.md)

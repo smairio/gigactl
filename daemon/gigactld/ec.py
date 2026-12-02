@@ -1,12 +1,19 @@
 """Embedded Controller access layer.
 
-Two backends, tried in order of preference:
+Three backends, tried in order of preference:
 
+* ``acpi_ec``  — read/write bytes through ``/dev/ec``, the character device the
+  out-of-tree ``acpi_ec`` module registers. It calls the kernel's exported
+  ``ec_read()``/``ec_write()`` exactly as ``ec_sys`` does, and is the only
+  backend that works on a Secure Boot machine: ``ec_sys`` marks its
+  ``write_support`` parameter ``module_param_hw()``, which lockdown refuses,
+  whereas ``acpi_ec`` has no such gate. Preferred over ``ec_sys`` when present
+  because a machine that installed it did so to get writes.
 * ``ec_sys``   — read/write bytes through ``/sys/kernel/debug/ec/ec0/io`` (the
-  kernel serialises each access). Preferred; requires the ``ec_sys`` module
-  (loaded with ``write_support=1`` for writes).
+  kernel serialises each access). Requires the ``ec_sys`` module (loaded with
+  ``write_support=1`` for writes, which Secure Boot forbids).
 * ``/dev/port`` — the raw ACPI EC handshake on ports 0x62/0x66, used when
-  ``ec_sys`` is unavailable.
+  neither module interface exists.
 
 Loaded without ``write_support=1``, ``ec_sys`` serves every read and refuses
 every write — the kernel answers ``EINVAL`` before looking at anything else.
@@ -33,6 +40,9 @@ from contextlib import contextmanager
 from typing import Iterator, Protocol
 
 EC_SYS_IO = "/sys/kernel/debug/ec/ec0/io"
+# The out-of-tree acpi_ec module's character device. Same byte-addressed EC
+# space as ec_sys's debugfs file, but usable under Secure Boot lockdown.
+EC_ACPI_DEV = "/dev/ec"
 # The kernel publishes whether ec_sys will accept writes, so the daemon can ask
 # instead of discovering it by having a write refused (#25).
 EC_SYS_WRITE_SUPPORT = "/sys/module/ec_sys/parameters/write_support"
@@ -63,6 +73,48 @@ class EcBackend(Protocol):
     def read(self, offset: int) -> int: ...
     def write(self, offset: int, value: int) -> None: ...
     def unwritable_reason(self) -> str | None: ...
+
+
+class AcpiEcBackend:
+    """Byte access via the out-of-tree ``acpi_ec`` module's ``/dev/ec``.
+
+    ``acpi_ec`` is ``ec_sys.c`` lifted out of tree: it registers a character
+    device and routes ``read()``/``write()`` straight to the kernel's exported
+    ``ec_read()``/``ec_write()``, which carry no lockdown check. That makes it
+    the one EC path that writes on a Secure Boot machine in integrity lockdown,
+    where ``ec_sys``'s ``write_support`` is refused outright and ``/dev/port``
+    is blocked as raw io port access.
+
+    It has no writability switch to consult — if the device node exists, the
+    module is loaded and signed, and writes land.
+    """
+    name = "acpi_ec"
+
+    def __init__(self, path: str = EC_ACPI_DEV) -> None:
+        self.path = path
+
+    @staticmethod
+    def available(path: str = EC_ACPI_DEV) -> bool:
+        """Whether the module is loaded — which means both reads and writes."""
+        return os.path.exists(path)
+
+    def unwritable_reason(self) -> str | None:
+        """Nothing to consult: acpi_ec has no read-only mode. A write that
+        cannot land fails on its own terms."""
+        return None
+
+    def read(self, offset: int) -> int:
+        with open(self.path, "rb", buffering=0) as f:
+            f.seek(offset)
+            b = f.read(1)
+        if len(b) != 1:
+            raise EcError(f"short read at {offset:#04x}")
+        return b[0]
+
+    def write(self, offset: int, value: int) -> None:
+        with open(self.path, "r+b", buffering=0) as f:
+            f.seek(offset)
+            f.write(bytes([value & 0xFF]))
 
 
 class EcSysBackend:
@@ -180,7 +232,9 @@ class DevPortBackend:
 
 
 def default_backend() -> EcBackend:
-    if EcSysBackend.available():
+    if AcpiEcBackend.available(EC_ACPI_DEV):
+        return AcpiEcBackend()
+    if EcSysBackend.available(EC_SYS_IO):
         return EcSysBackend()
     return DevPortBackend()
 

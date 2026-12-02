@@ -6,8 +6,8 @@ from unittest.mock import patch
 
 import pytest
 
-from gigactld.ec import (DevPortBackend, EcError, EcNotWritable, EcSysBackend,
-                         EmbeddedController)
+from gigactld.ec import (AcpiEcBackend, DevPortBackend, EcError, EcNotWritable,
+                         EcSysBackend, EmbeddedController, default_backend)
 
 
 class FakePortFile:
@@ -121,6 +121,45 @@ def test_ecsys_available_reflects_path(tmp_path):
     io = _fill(tmp_path / "io")
     assert EcSysBackend.available(str(io)) is True
     assert EcSysBackend.available(str(tmp_path / "nope")) is False
+
+
+def test_acpi_ec_reads_byte_at_offset(tmp_path):
+    io = _fill(tmp_path / "ec")
+    b = AcpiEcBackend(str(io))
+    assert b.read(0x07) == 0x07
+    assert b.read(0xCE) == 0xCE
+
+
+def test_acpi_ec_writes_only_target_byte(tmp_path):
+    io = _fill(tmp_path / "ec")
+    b = AcpiEcBackend(str(io))
+    b.write(0x10, 0xAB)
+    raw = (tmp_path / "ec").read_bytes()
+    assert raw[0x10] == 0xAB
+    assert raw[0x11] == 0x11  # neighbour untouched
+
+
+def test_acpi_ec_available_reflects_path(tmp_path):
+    io = _fill(tmp_path / "ec")
+    assert AcpiEcBackend.available(str(io)) is True
+    assert AcpiEcBackend.available(str(tmp_path / "nope")) is False
+
+
+def test_acpi_ec_is_always_writable(tmp_path):
+    assert AcpiEcBackend(str(tmp_path / "ec")).unwritable_reason() is None
+
+
+def test_default_backend_prefers_acpi_ec(tmp_path, monkeypatch):
+    io = _fill(tmp_path / "ec")
+    monkeypatch.setattr("gigactld.ec.EC_ACPI_DEV", str(io))
+    assert default_backend().name == "acpi_ec"
+
+
+def test_default_backend_falls_back_to_ec_sys(tmp_path, monkeypatch):
+    io = _fill(tmp_path / "io")
+    monkeypatch.setattr("gigactld.ec.EC_ACPI_DEV", str(tmp_path / "no-ec"))
+    monkeypatch.setattr("gigactld.ec.EC_SYS_IO", str(io))
+    assert default_backend().name == "ec_sys"
 
 
 def test_controller_read_u8_via_backend(tmp_path):
