@@ -48,6 +48,23 @@ EC_ACPI_DEV = "/dev/ec"
 EC_SYS_WRITE_SUPPORT = "/sys/module/ec_sys/parameters/write_support"
 LOCK_PATH = "/run/lock/gigactl-ec.lock"
 
+# The kernel's lockdown mode, active one in brackets: "none [integrity]
+# confidentiality". Secure Boot turns it on.
+KERNEL_LOCKDOWN = "/sys/kernel/security/lockdown"
+
+LOCKDOWN_REASON = (
+    "Secure Boot has locked the kernel, so the EC can only be read. To control "
+    "the fans and the keyboard, install the acpi_ec module (see 'Secure Boot' "
+    "in the gigactl README).")
+
+# /dev/port under lockdown: blocked outright, reads included, so the ec_sys
+# sentence ("can only be read") would be untrue there.
+LOCKDOWN_PORT_REASON = (
+    "Secure Boot has locked the kernel, and it blocks /dev/port, the only way "
+    "this machine has to reach the EC. To read and control the fans and the "
+    "keyboard, install the acpi_ec module (see 'Secure Boot' in the gigactl "
+    "README).")
+
 READ_ONLY_REASON = (
     "the kernel's EC interface is read-only: the ec_sys module was loaded "
     "without write support. Reload it with "
@@ -122,9 +139,11 @@ class EcSysBackend:
     name = "ec_sys"
 
     def __init__(self, path: str = EC_SYS_IO,
-                 write_support_path: str = EC_SYS_WRITE_SUPPORT) -> None:
+                 write_support_path: str = EC_SYS_WRITE_SUPPORT,
+                 lockdown_path: str = KERNEL_LOCKDOWN) -> None:
         self.path = path
         self.write_support_path = write_support_path
+        self.lockdown_path = lockdown_path
 
     @staticmethod
     def available(path: str = EC_SYS_IO) -> bool:
@@ -149,7 +168,11 @@ class EcSysBackend:
                 setting = f.read().strip()
         except OSError:
             return None
-        return None if setting.upper() in ("Y", "1") else READ_ONLY_REASON
+        if setting.upper() in ("Y", "1"):
+            return None
+        # Under lockdown the kernel refuses write_support outright, so the
+        # reload advice would send the user round in circles (#47).
+        return LOCKDOWN_REASON if locked_down(self.lockdown_path) else READ_ONLY_REASON
 
     def read(self, offset: int) -> int:
         with open(self.path, "rb", buffering=0) as f:
@@ -188,13 +211,16 @@ class DevPortBackend:
     IBF = 0x02   # input buffer full (host -> EC pending)
     _SPINS = 100_000
 
-    def __init__(self, path: str = "/dev/port") -> None:
+    def __init__(self, path: str = "/dev/port",
+                 lockdown_path: str = KERNEL_LOCKDOWN) -> None:
         self.path = path
+        self.lockdown_path = lockdown_path
 
     def unwritable_reason(self) -> str | None:
-        """Nothing to consult: port I/O has no equivalent switch to read, so a
-        write is attempted and fails on its own terms if it cannot land."""
-        return None
+        """Lockdown blocks /dev/port outright, reads included; say so rather
+        than let every access fail with a bare errno. Otherwise there is no
+        switch to consult, and a write fails on its own terms."""
+        return LOCKDOWN_PORT_REASON if locked_down(self.lockdown_path) else None
 
     def _inb(self, f, port: int) -> int:
         f.seek(port)
@@ -213,6 +239,9 @@ class DevPortBackend:
         raise EcError("EC status timeout")
 
     def read(self, offset: int) -> int:
+        reason = self.unwritable_reason()
+        if reason:  # lockdown: the open would fail with a bare EPERM
+            raise EcError(reason)
         with open(self.path, "r+b", buffering=0) as f:
             self._wait(f, self.IBF, False)
             self._outb(f, self.CMD, self.RD_EC)
@@ -222,6 +251,9 @@ class DevPortBackend:
             return self._inb(f, self.DATA)
 
     def write(self, offset: int, value: int) -> None:
+        reason = self.unwritable_reason()
+        if reason:
+            raise EcNotWritable(reason)
         with open(self.path, "r+b", buffering=0) as f:
             self._wait(f, self.IBF, False)
             self._outb(f, self.CMD, self.WR_EC)
@@ -229,6 +261,18 @@ class DevPortBackend:
             self._outb(f, self.DATA, offset)
             self._wait(f, self.IBF, False)
             self._outb(f, self.DATA, value)
+
+
+def locked_down(path: str = KERNEL_LOCKDOWN) -> bool:
+    """Whether the kernel runs in lockdown, as it does under Secure Boot. An
+    unreadable file means no lockdown we know of."""
+    try:
+        with open(path) as f:
+            text = f.read()
+    except OSError:
+        return False
+    start, end = text.find("["), text.find("]")
+    return 0 <= start < end and text[start + 1:end] != "none"
 
 
 def default_backend() -> EcBackend:

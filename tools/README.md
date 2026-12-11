@@ -48,9 +48,10 @@ Run them in this order. Each one prints what it is doing.
 `daemon_smoke.py` needs PyGObject: `python3-gi` on Ubuntu, `python3-gobject`
 on Fedora.
 
-The tools use the EC the same way the daemon does: through the kernel's
-`ec_sys` module when it is loaded, otherwise through `/dev/port` (Fedora's
-kernel has no `ec_sys`).
+The tools use the EC the same way the daemon does: through `/dev/ec` if the
+acpi_ec module is installed, else the kernel's `ec_sys` module when it is
+loaded, otherwise through `/dev/port` (Fedora's kernel has no `ec_sys`). With
+Secure Boot on, only `/dev/ec` can write; the tools say so and stop.
 
 ### Which fan spins? This matters most
 

@@ -27,8 +27,9 @@ class _Conn:
 
 
 def main() -> int:
-    # The daemon's own backend choice: ec_sys if loaded, /dev/port only if
-    # not. Creating it touches no hardware; the checks come first.
+    # The daemon's own backend choice: /dev/ec if acpi_ec is installed,
+    # else ec_sys if loaded, /dev/port only if neither.
+    # Creating it touches no hardware; the checks come first.
     ec = EmbeddedController()
     # The daemon check matters most here: this runs a second ProfileEngine,
     # and two engines driving the same fans would fight over every tick.

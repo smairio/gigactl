@@ -80,7 +80,10 @@ Next is the
 .B ec_sys
 debugfs interface, where the kernel's own driver performs and serialises each
 transaction. The package loads it with write support at boot. Secure Boot
-refuses that write support, so on those machines this module stays read-only.
+refuses that write support, so on those machines the package loads it read-only
+instead: temperatures and fan speeds still work, and
+.B EcStatus
+says that Secure Boot is why nothing can be written.
 .PP
 The last fallback is raw port I/O through
 .IR /dev/port ,

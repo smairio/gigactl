@@ -66,29 +66,43 @@ class FakePortFile:
         return len(data)
 
 
-def test_devport_reads_a_register_through_the_handshake():
-    fake = FakePortFile()
-    with patch("builtins.open", return_value=fake):
-        assert DevPortBackend("/dev/port").read(0x07) == 0x55
+_REAL_OPEN = open
 
 
-def test_devport_writes_a_register_through_the_handshake():
+def _port_only(fake):
+    """Patch open() for /dev/port alone. Anything else, such as the lockdown
+    file the backend consults first, opens for real."""
+    return patch("builtins.open", side_effect=lambda path, *a, **k:
+                 fake if path == "/dev/port" else _REAL_OPEN(path, *a, **k))
+
+
+def _devport(tmp_path):
+    return DevPortBackend("/dev/port", str(tmp_path / "no-lockdown-file"))
+
+
+def test_devport_reads_a_register_through_the_handshake(tmp_path):
     fake = FakePortFile()
-    with patch("builtins.open", return_value=fake):
-        DevPortBackend("/dev/port").write(0xCE, 0xAB)
+    with _port_only(fake):
+        assert _devport(tmp_path).read(0x07) == 0x55
+
+
+def test_devport_writes_a_register_through_the_handshake(tmp_path):
+    fake = FakePortFile()
+    with _port_only(fake):
+        _devport(tmp_path).write(0xCE, 0xAB)
     assert fake.regs[0xCE] == 0xAB
 
 
-def test_devport_times_out_when_the_ec_never_clears_ibf():
+def test_devport_times_out_when_the_ec_never_clears_ibf(tmp_path):
     class StuckFile(FakePortFile):
         def read(self, n=1):
             if self.pos == DevPortBackend.CMD:
                 return bytes([DevPortBackend.IBF])
             return super().read(n)
 
-    backend = DevPortBackend("/dev/port")
+    backend = _devport(tmp_path)
     backend._SPINS = 100
-    with patch("builtins.open", return_value=StuckFile()):
+    with _port_only(StuckFile()):
         with pytest.raises(EcError, match="timeout"):
             backend.read(0x07)
 
@@ -101,16 +115,24 @@ def _fill(path, mutate=None):
     return path
 
 
+def _ecsys(io, tmp_path):
+    """An ec_sys backend that reads nothing from the real machine: on a host
+    whose own ec_sys is read-only, or locked down, a test that consulted the
+    real /sys files would fail for reasons that have nothing to do with it."""
+    return EcSysBackend(str(io), str(tmp_path / "no-write-support-param"),
+                        str(tmp_path / "no-lockdown-file"))
+
+
 def test_ecsys_reads_byte_at_offset(tmp_path):
     io = _fill(tmp_path / "io")
-    b = EcSysBackend(str(io))
+    b = _ecsys(io, tmp_path)
     assert b.read(0x07) == 0x07
     assert b.read(0xCE) == 0xCE
 
 
 def test_ecsys_writes_only_target_byte(tmp_path):
     io = _fill(tmp_path / "io")
-    b = EcSysBackend(str(io))
+    b = _ecsys(io, tmp_path)
     b.write(0x10, 0xAB)
     raw = (tmp_path / "io").read_bytes()
     assert raw[0x10] == 0xAB
@@ -164,7 +186,7 @@ def test_default_backend_falls_back_to_ec_sys(tmp_path, monkeypatch):
 
 def test_controller_read_u8_via_backend(tmp_path):
     io = _fill(tmp_path / "io")
-    ec = EmbeddedController(backend=EcSysBackend(str(io)),
+    ec = EmbeddedController(backend=_ecsys(io, tmp_path),
                             lock_path=str(tmp_path / "lock"))
     with ec.transaction():
         assert ec.read_u8(0x0A) == 0x0A
@@ -175,7 +197,7 @@ def test_controller_read_u16_be_is_high_byte_first(tmp_path):
         d[0xD0], d[0xD1] = 0x03, 0x6C  # 0x036C = 876
 
     io = _fill(tmp_path / "io", setup)
-    ec = EmbeddedController(backend=EcSysBackend(str(io)),
+    ec = EmbeddedController(backend=_ecsys(io, tmp_path),
                             lock_path=str(tmp_path / "lock"))
     assert ec.read_u16_be(0xD0, 0xD1) == 0x036C
 
@@ -183,7 +205,7 @@ def test_controller_read_u16_be_is_high_byte_first(tmp_path):
 def test_transaction_takes_an_exclusive_lock(tmp_path):
     io = _fill(tmp_path / "io")
     lock = tmp_path / "lock"
-    ec = EmbeddedController(backend=EcSysBackend(str(io)), lock_path=str(lock))
+    ec = EmbeddedController(backend=_ecsys(io, tmp_path), lock_path=str(lock))
     with ec.transaction():
         # while the transaction holds LOCK_EX, a non-blocking grab must fail
         with open(lock) as probe:
@@ -208,7 +230,7 @@ def _backend(tmp_path, write_support):
     io = _fill(tmp_path / "io")
     param = tmp_path / "write_support"
     param.write_text(write_support)
-    return EcSysBackend(str(io), str(param)), io
+    return EcSysBackend(str(io), str(param), str(tmp_path / "no-lockdown-file")), io
 
 
 def test_ecsys_still_reads_when_the_module_is_read_only(tmp_path):
@@ -255,7 +277,7 @@ def test_ecsys_assumes_writable_when_the_parameter_is_missing(tmp_path):
     """No parameter file means this is not a kernel whose gate we understand;
     guessing 'broken' would refuse writes that would have worked."""
     io = _fill(tmp_path / "io")
-    b = EcSysBackend(str(io), str(tmp_path / "absent"))
+    b = EcSysBackend(str(io), str(tmp_path / "absent"), str(tmp_path / "no-lockdown-file"))
     assert b.unwritable_reason() is None
     b.write(0x10, 0xAB)
     assert io.read_bytes()[0x10] == 0xAB
@@ -265,3 +287,61 @@ def test_default_backend_falls_back_to_dev_port(tmp_path, monkeypatch):
     monkeypatch.setattr("gigactld.ec.EC_ACPI_DEV", str(tmp_path / "no-ec"))
     monkeypatch.setattr("gigactld.ec.EC_SYS_IO", str(tmp_path / "no-io"))
     assert default_backend().name == "dev_port"
+
+
+# --- Secure Boot ---------------------------------------------------------------
+#
+# With Secure Boot on, the kernel runs in lockdown. ec_sys can then only load
+# read-only (write_support is a hardware parameter, which lockdown refuses) and
+# /dev/port is blocked. "Reload the module" is useless advice there (#47); the
+# only fix is the acpi_ec module, so that is what the status has to say.
+
+def _lockdown(tmp_path, active):
+    f = tmp_path / "lockdown"
+    f.write_text("none [integrity] confidentiality\n" if active
+                 else "[none] integrity confidentiality\n")
+    return str(f)
+
+
+def test_a_read_only_ec_sys_under_secure_boot_points_to_acpi_ec(tmp_path):
+    io = _fill(tmp_path / "io")
+    param = tmp_path / "write_support"
+    param.write_text("N\n")
+    b = EcSysBackend(str(io), str(param), _lockdown(tmp_path, active=True))
+    reason = b.unwritable_reason() or ""
+    assert "Secure Boot" in reason and "acpi_ec" in reason, reason
+    assert "modprobe" not in reason, "reloading cannot help under lockdown"
+
+
+def test_a_read_only_ec_sys_without_secure_boot_still_says_reload(tmp_path):
+    io = _fill(tmp_path / "io")
+    param = tmp_path / "write_support"
+    param.write_text("N\n")
+    b = EcSysBackend(str(io), str(param), _lockdown(tmp_path, active=False))
+    assert "modprobe" in (b.unwritable_reason() or "")
+
+
+def test_dev_port_under_secure_boot_says_why_instead_of_failing_on_open(tmp_path):
+    b = DevPortBackend(str(tmp_path / "port"), _lockdown(tmp_path, active=True))
+    reason = b.unwritable_reason() or ""
+    assert "Secure Boot" in reason and "acpi_ec" in reason, reason
+
+
+def test_dev_port_under_secure_boot_does_not_claim_reads_still_work(tmp_path):
+    """Lockdown blocks /dev/port completely, reads included. The ec_sys
+    sentence ("the EC can only be read") would tell a Fedora user that
+    temperatures work while none ever arrive."""
+    b = DevPortBackend(str(tmp_path / "port"), _lockdown(tmp_path, active=True))
+    assert "only be read" not in (b.unwritable_reason() or "")
+
+
+def test_dev_port_under_secure_boot_refuses_in_words_not_errno(tmp_path):
+    """Fail with the sentence before opening /dev/port, instead of handing the
+    kernel's "[Errno 1] Operation not permitted" to the user."""
+    port = tmp_path / "port"
+    port.write_bytes(bytes(256))
+    b = DevPortBackend(str(port), _lockdown(tmp_path, active=True))
+    with pytest.raises(EcNotWritable, match="Secure Boot"):
+        b.write(0x10, 0xAB)
+    with pytest.raises(EcError, match="Secure Boot"):
+        b.read(0x07)
