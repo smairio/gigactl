@@ -259,3 +259,9 @@ def test_ecsys_assumes_writable_when_the_parameter_is_missing(tmp_path):
     assert b.unwritable_reason() is None
     b.write(0x10, 0xAB)
     assert io.read_bytes()[0x10] == 0xAB
+
+
+def test_default_backend_falls_back_to_dev_port(tmp_path, monkeypatch):
+    monkeypatch.setattr("gigactld.ec.EC_ACPI_DEV", str(tmp_path / "no-ec"))
+    monkeypatch.setattr("gigactld.ec.EC_SYS_IO", str(tmp_path / "no-io"))
+    assert default_backend().name == "dev_port"
