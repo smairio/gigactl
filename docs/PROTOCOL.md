@@ -141,6 +141,15 @@ swapped: the command for fan *N* moves duty register *N*, and its tach. Which
 fan 1 really the fan that cools the CPU? — is still open for the G5 GE too. And
 it is a different model: it settles nothing for the G5 KF in #24.
 
+A second G5 GE owner (BIOS FB04) later ran the hardware form's one-fan test
+through the daemon ([#44](https://github.com/smairio/gigactl/issues/44)): with
+fan 1 alone at 80 %, `gfan status` read 80 % from `0xCE` and 0 % from `0xCF`,
+and the right-hand fan got louder. That is the physical side, but nobody has
+recorded which side the CPU fan sits on in that chassis, so the question stays
+open. A G5 KD owner ([#43](https://github.com/smairio/gigactl/issues/43))
+answered "the left fan" on the same form but sent no `gfan status` from the
+test, so it is not clear the test ran; that answer is not counted.
+
 ### Does the fan command need four parameters?
 
 The same report describes the `0xC1` fan command as requiring `FBF1` set to a
@@ -191,6 +200,14 @@ in [`docs/probe/g5-ge-fb06.txt`](probe/g5-ge-fb06.txt).
   colours (`0xCA`). The keys turned orange at full brightness and then back to
   the factory blue. Both colours came out as intended, which is what the B,R,G
   byte order documented above predicts.
+
+#### Gigabyte G5 GE (BIOS FB04, Ubuntu 24.04), November 2026 — [#44](https://github.com/smairio/gigactl/issues/44)
+
+Reported through the hardware form, with the 1.0.2 package and `ec_sys`
+loaded with write support. Fans, keyboard colour and brightness, the app and the
+tray all worked. One-fan test (`SetFanDuty` fan 1 to 80 % through the daemon):
+fan 1 at 80 % and about 4,759 RPM, fan 2 at 0 % and stopped, and the right-hand
+fan got louder.
 
 ## Dead ends (so you don't repeat them)
 
