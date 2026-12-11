@@ -146,7 +146,9 @@ through the daemon ([#44](https://github.com/smairio/gigactl/issues/44)): with
 fan 1 alone at 80 %, `gfan status` read 80 % from `0xCE` and 0 % from `0xCF`,
 and the right-hand fan got louder. That is the physical side, but nobody has
 recorded which side the CPU fan sits on in that chassis, so the question stays
-open.
+open. A G5 KD owner ([#43](https://github.com/smairio/gigactl/issues/43))
+answered "the left fan" on the same form but sent no `gfan status` from the
+test, so it is not clear the test ran; that answer is not counted.
 
 ### Does the fan command need four parameters?
 

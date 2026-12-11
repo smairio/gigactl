@@ -28,7 +28,7 @@ serialising on the same lock the daemon uses. And when they *cannot tell* — no
 | Gigabyte **G5 GE** (i5-12500H / RTX 3050) | 👍 Reported working by a user — measured with the scripts in `tools/` ([#36](https://github.com/smairio/gigactl/pull/36)) |
 | Gigabyte **G5 KD** | 👍 Reported working by a user ([#43](https://github.com/smairio/gigactl/issues/43)) |
 | Gigabyte **G5 MF** | 👍 Reported working by a user ([#46](https://github.com/smairio/gigactl/issues/46)) |
-| Gigabyte **G7 GD** | 👍 Reported working by a user, with Secure Boot on, through acpi_ec ([#48](https://github.com/smairio/gigactl/pull/48)) |
+| Gigabyte **G7 GD** | 👍 Fans and keyboard reported working by a user, with Secure Boot on, through acpi_ec ([#48](https://github.com/smairio/gigactl/pull/48)) |
 | Other Gigabyte G5 / G6 / G7 (same Clevo platform) | 🟢 Expected to work — untested, please report! |
 | Any other Gigabyte laptop | ❌ Refused by the built-in model guard |
 
