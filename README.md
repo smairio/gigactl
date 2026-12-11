@@ -139,7 +139,9 @@ Secure Boot puts the kernel in lockdown. In that mode `ec_sys` cannot be loaded
 with write support at all — `write_support` is declared as a hardware module
 parameter, and the kernel refuses every value for it — and raw I/O through
 `/dev/port` is blocked. On such a machine neither of the built-in backends can
-write, so the fans and the keyboard stay under firmware control.
+write, so the fans and the keyboard stay under firmware control. gigactl still
+loads `ec_sys` read-only there, so the app keeps showing temperatures and fan
+speeds, and it says that Secure Boot is the reason nothing can be changed.
 
 The daemon can also use `/dev/ec`, the character device registered by the
 out-of-tree [acpi_ec](https://github.com/saidsay-so/acpi_ec) module. That module

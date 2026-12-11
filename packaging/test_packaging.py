@@ -390,3 +390,23 @@ def test_purge_removes_the_daemon_state():
 
 def test_the_state_directory_is_owned_by_the_package():
     assert "var/lib/gigactl" in text("debian/dirs")
+
+
+MODPROBE_CONF = "debian/extra/modprobe.d/gigactl.conf"
+
+
+def test_ec_sys_falls_back_to_read_only_when_write_support_is_refused():
+    """Secure Boot's lockdown refuses ec_sys's write_support, and with an
+    'options' line the whole load fails with it: no debugfs file, so not even
+    the temperatures (#47). The package must ask for write support and, if the
+    kernel refuses, still load the module read-only."""
+    lines = [line.strip() for line in text(MODPROBE_CONF).splitlines()
+             if line.strip() and not line.lstrip().startswith("#")]
+    assert not any(line.startswith("options ec_sys") and "write_support" in line
+                   for line in lines), "an options line would make the fallback fail too"
+    install = [line for line in lines if line.startswith("install ec_sys ")]
+    assert len(install) == 1, lines
+    first, sep, fallback = install[0][len("install ec_sys "):].partition("||")
+    assert sep, "no fallback after the first attempt"
+    assert "--ignore-install ec_sys" in first and "write_support=1" in first, first
+    assert "--ignore-install ec_sys" in fallback and "write_support" not in fallback, fallback
