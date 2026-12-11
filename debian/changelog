@@ -1,3 +1,38 @@
+gigactl (1.1.0) noble; urgency=medium
+
+  * Works with Secure Boot on. Secure Boot locks the kernel, which blocks
+    both ways gigactl used to reach the Embedded Controller. gigactl now also
+    uses /dev/ec from the acpi_ec module, which works under Secure Boot; the
+    README explains how to install it. Without acpi_ec, gigactl now loads
+    ec_sys read-only, so it can still show temperatures and fan speeds, and
+    it says that Secure Boot is why it cannot change them. Thanks to qalsud
+    (#48); reported in #47.
+
+  * Short temperature spikes no longer make the fans jump. Below 85°C the fan
+    curve follows the middle of the last five readings; at 85°C and above it
+    still reacts at once. Reported in #33.
+
+  * A CPU turbo boost switch in the app, on Intel machines that have one. Off
+    keeps the CPU cooler and quieter, but slower in short bursts. Thanks to
+    hoangisreal (#38).
+
+  * If the daemon cannot reach the fan controller for a few seconds, it hands
+    the fans back to the firmware curve and says so. Thanks to hoangisreal
+    (#37).
+
+  * A manual fan speed (gfan 70) followed by a keyboard change no longer
+    erases your saved fan profile or custom curve.
+
+  * Only root can hold the EC lock now. Before, any user on the machine could
+    hold it and freeze the daemon, with the fans stuck where they were.
+
+  * Scripts in tools/ for owners who want to check a new model, and hardware
+    report and bug forms on GitHub. Reported working by users: G5 GE, G5 KF5,
+    G5 KD, G5 MF and G7 GD. Thanks to hoangisreal (#36) and to everyone who
+    sent a report.
+
+ -- khalil Smairi <smairio98@gmail.com>  Fri, 11 Dec 2026 10:45:24 +0100
+
 gigactl (1.0.2) noble; urgency=medium
 
   * The app now starts on a machine that has never run a cairo-drawing GTK
