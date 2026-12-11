@@ -595,3 +595,22 @@ def test_dev_port_under_secure_boot_refuses_in_words_not_errno(tmp_path):
         b.write(0x10, 0xAB)
     with pytest.raises(EcError, match="Secure Boot"):
         b.read(0x07)
+
+
+def test_once_a_lock_is_known_held_the_next_tries_do_not_wait_again(tmp_path):
+    """A tick makes several transactions: telemetry, then, once the failsafe
+    has tripped, a handback for each fan. If each waited the full time for a
+    holder already known to be there, the waits would add up, and the
+    one-thread daemon would answer nobody for most of every poll."""
+    ec = _controller(tmp_path, lock_wait_s=0.5)
+    assert _attempt(ec) is None
+    holder = _hold(_lock(tmp_path))
+    try:
+        _attempt(ec)  # waits once, then gives up
+        start = time.monotonic()
+        outcome = _attempt(ec)
+        second = time.monotonic() - start
+    finally:
+        holder.close()
+    assert isinstance(outcome, EcLockUnavailable), outcome
+    assert second < 0.25, second

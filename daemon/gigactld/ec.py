@@ -421,8 +421,13 @@ class EmbeddedController:
     def _take_lock(self) -> int:
         try:
             fd = _open_lock(self.lock_path)
+            # Wait for a holder only while the lock is believed free. Once a
+            # wait has failed, later tries (the rest of this tick, the ticks
+            # after) only check, so waits never add up; the first one that gets
+            # the lock clears the fault and brings the wait back.
+            wait = 0.0 if self._lock_fault else self.lock_wait_s
             try:
-                _flock_within(fd, self.lock_path, self.lock_wait_s)
+                _flock_within(fd, self.lock_path, wait)
             except BaseException:
                 os.close(fd)
                 raise
