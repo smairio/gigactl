@@ -31,9 +31,16 @@ class FakeEc:
         # could not have known in advance — as opposed to `unwritable`, which
         # is the gate we can read before trying.
         self.write_error = None
+        # Set to a sentence to emulate an EC lock that cannot be taken (another
+        # program holds it, or it is not safe to use): every transaction is
+        # refused with it, reads included, as the real lock refuses them.
+        self.locked_out = None
 
     def unwritable_reason(self):
         return self.unwritable
+
+    def lock_fault(self):
+        return self.locked_out
 
     def write_u8(self, off, val):
         from gigactld import ec, fans, mailbox
@@ -57,6 +64,10 @@ class FakeEc:
         return (self.read_u8(hi) << 8) | self.read_u8(lo)
 
     def transaction(self):
+        if self.locked_out:
+            from gigactld import ec
+
+            raise ec.EcLockUnavailable(self.locked_out)
         return nullcontext()
 
 

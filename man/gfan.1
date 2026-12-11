@@ -45,7 +45,7 @@ No daemon is running, so
 drives the controller itself and re\-runs itself under
 .BR sudo (8)
 to do so. Concurrent invocations take
-.I /run/lock/gigactl\-ec.lock
+.I /run/gigactl/ec.lock
 \(em the same lock the daemon takes \(em so their command sequences cannot
 interleave. This mode needs the
 .B ec_probe
@@ -107,12 +107,14 @@ The manual duty cycle last set in direct mode, reported by
 .BR "gfan status" .
 Absent when the firmware is in control. Cleared on reboot.
 .TP
-.I /run/lock/gigactl\-ec.lock
+.I /run/gigactl/ec.lock
 Serialises Embedded Controller access between
 .BR gfan ,
 .BR gkbd (1)
 and
 .BR gigactld (8).
+Only root can enter its folder, so no other user can hold the lock; a lock
+anyone else could reach is refused, with the command that fixes it.
 .SH NOTES
 Verified on the Gigabyte G6 KF. Other G5, G6 and G7 models are expected to
 work \(em they are the same Clevo\-ODM platform \(em and print a notice saying

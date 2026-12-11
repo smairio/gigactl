@@ -317,10 +317,13 @@ class Daemon:
         Asked fresh rather than remembered, so a machine that is fixed while the
         daemon runs stops complaining on its own.
         """
-        # A read-only EC outranks a generic write failure: both are true at
-        # once when the module lacks write support, and only one of them tells
-        # the user what to do about it.
-        return self.ec.unwritable_reason() or self._engine_fault or ""
+        # An EC lock we cannot take outranks the rest: while it lasts nothing
+        # reaches the EC at all, reads included, so it is the first thing to
+        # fix. A read-only EC outranks a generic write failure: both are true
+        # at once when the module lacks write support, and only one of them
+        # tells the user what to do about it.
+        return (self.ec.lock_fault() or self.ec.unwritable_reason()
+                or self._engine_fault or "")
 
     def _sync_ec_status(self) -> None:
         """Log and announce the EC status, but only when it changes.
@@ -479,6 +482,10 @@ class Daemon:
             else:
                 self._tick_failures = 0
                 reached = True
+        except ec_mod.EcLockUnavailable:
+            # Already EcStatus, which _sync_ec_status logs when it changes; a
+            # line per tick on top would bury the journal and say nothing new.
+            self._note_tick_failure()
         except Exception as exc:
             print(f"gigactld: tick failed: {exc}", flush=True)
             self._note_tick_failure()

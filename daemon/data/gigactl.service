@@ -15,6 +15,14 @@ BusName=io.github.smairio.gigactl
 # daemon. modprobe.d/gigactl.conf asks for write support, and loads the module
 # read-only if Secure Boot refuses it.
 ExecStartPre=-/sbin/modprobe ec_sys
+# The EC lock, /run/gigactl/ec.lock, lives here. flock needs only an open file,
+# so a lock any user could open, any user could hold for ever, and the daemon
+# would wait on it with the fans wherever they were. 0700 keeps everyone but
+# root out, and systemd re-applies it on every start. Kept when the daemon stops,
+# so the lock is never deleted while gfan, gkbd or the restore below holds it.
+RuntimeDirectory=gigactl
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 ExecStart=/usr/bin/gigactld
 Restart=on-failure
 RestartSec=2

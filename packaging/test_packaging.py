@@ -17,14 +17,14 @@ from __future__ import annotations
 
 import re
 import stat
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 from conftest import (BUILT_BY_RULES, PACKAGE_DIRS, ROOT, changelog_version,
-                      control_field, control_text, desktop_entry, icon_sizes, install_lines,
-                      installed_files, launcher_programs, private_dir,
-                      pyproject_scripts, required_gi_namespaces, rules_variable,
-                      text, third_party_imports, unit_values)
+                      control_field, control_text, daemon_lock_path, desktop_entry,
+                      icon_sizes, install_lines, installed_files, launcher_programs,
+                      private_dir, pyproject_scripts, required_gi_namespaces,
+                      rules_variable, text, third_party_imports, unit_values)
 
 DESKTOP_ENTRIES = ["gui/data/io.github.smairio.gigactl.desktop",
                    "gui/data/gigactl-tray.desktop"]
@@ -109,6 +109,20 @@ def test_the_unit_loads_ec_sys_before_starting():
     assert any(re.match(r"-?/s?bin/modprobe ec_sys", v) for v in values), values
     assert all(v.startswith("-") for v in values), \
         "a kernel without ec_sys must not stop the daemon from starting"
+
+
+def test_the_unit_makes_the_ec_lock_folder_for_root_alone():
+    """The EC lock used to sit in /run/lock, which any user may enter, so any
+    user could hold it for ever and freeze the daemon. Its folder is now the
+    unit's runtime directory: systemd sets it to 0700 on every start, before
+    the daemon runs, and keeps it when the daemon stops, so a lock that gfan,
+    gkbd or the ExecStopPost restore may be holding is never deleted under
+    them."""
+    folder = PurePosixPath(daemon_lock_path()).parent
+    assert folder.parent == PurePosixPath("/run"), folder
+    assert unit_values(UNIT, "RuntimeDirectory") == [folder.name]
+    assert unit_values(UNIT, "RuntimeDirectoryMode") == ["0700"]
+    assert unit_values(UNIT, "RuntimeDirectoryPreserve") == ["yes"]
 
 
 def test_the_unit_ships_where_packages_ship_units():
