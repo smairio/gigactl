@@ -28,7 +28,7 @@ body:
     attributes:
       label: gigactl version, and how you installed it
       description: For the .deb, `dpkg-query -W gigactl`. For a checkout, `git log -1 --oneline`.
-      placeholder: 1.0.2, from the .deb
+      placeholder: 1.1.0, from the .deb
     validations:
       required: true
 

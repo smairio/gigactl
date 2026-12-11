@@ -53,7 +53,7 @@ Both tools check your DMI vendor/model before writing anything, and `gfan` verif
 ### The package (recommended)
 
 ```bash
-sudo apt install ./gigactl_1.0.0_amd64.deb
+sudo apt install ./gigactl_1.1.0_amd64.deb
 ```
 
 One `.deb` installs everything: the **GigaControl** desktop app, the `gigactld`
