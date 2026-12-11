@@ -57,6 +57,14 @@ LOCKDOWN_REASON = (
     "the fans and the keyboard, install the acpi_ec module (see 'Secure Boot' "
     "in the gigactl README).")
 
+# /dev/port under lockdown: blocked outright, reads included, so the ec_sys
+# sentence ("can only be read") would be untrue there.
+LOCKDOWN_PORT_REASON = (
+    "Secure Boot has locked the kernel, and it blocks /dev/port, the only way "
+    "this machine has to reach the EC. To read and control the fans and the "
+    "keyboard, install the acpi_ec module (see 'Secure Boot' in the gigactl "
+    "README).")
+
 READ_ONLY_REASON = (
     "the kernel's EC interface is read-only: the ec_sys module was loaded "
     "without write support. Reload it with "
@@ -212,7 +220,7 @@ class DevPortBackend:
         """Lockdown blocks /dev/port outright, reads included; say so rather
         than let every access fail with a bare errno. Otherwise there is no
         switch to consult, and a write fails on its own terms."""
-        return LOCKDOWN_REASON if locked_down(self.lockdown_path) else None
+        return LOCKDOWN_PORT_REASON if locked_down(self.lockdown_path) else None
 
     def _inb(self, f, port: int) -> int:
         f.seek(port)
@@ -231,6 +239,9 @@ class DevPortBackend:
         raise EcError("EC status timeout")
 
     def read(self, offset: int) -> int:
+        reason = self.unwritable_reason()
+        if reason:  # lockdown: the open would fail with a bare EPERM
+            raise EcError(reason)
         with open(self.path, "r+b", buffering=0) as f:
             self._wait(f, self.IBF, False)
             self._outb(f, self.CMD, self.RD_EC)
@@ -240,6 +251,9 @@ class DevPortBackend:
             return self._inb(f, self.DATA)
 
     def write(self, offset: int, value: int) -> None:
+        reason = self.unwritable_reason()
+        if reason:
+            raise EcNotWritable(reason)
         with open(self.path, "r+b", buffering=0) as f:
             self._wait(f, self.IBF, False)
             self._outb(f, self.CMD, self.WR_EC)

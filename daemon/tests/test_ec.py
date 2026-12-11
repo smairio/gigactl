@@ -66,29 +66,43 @@ class FakePortFile:
         return len(data)
 
 
-def test_devport_reads_a_register_through_the_handshake():
-    fake = FakePortFile()
-    with patch("builtins.open", return_value=fake):
-        assert DevPortBackend("/dev/port").read(0x07) == 0x55
+_REAL_OPEN = open
 
 
-def test_devport_writes_a_register_through_the_handshake():
+def _port_only(fake):
+    """Patch open() for /dev/port alone. Anything else, such as the lockdown
+    file the backend consults first, opens for real."""
+    return patch("builtins.open", side_effect=lambda path, *a, **k:
+                 fake if path == "/dev/port" else _REAL_OPEN(path, *a, **k))
+
+
+def _devport(tmp_path):
+    return DevPortBackend("/dev/port", str(tmp_path / "no-lockdown-file"))
+
+
+def test_devport_reads_a_register_through_the_handshake(tmp_path):
     fake = FakePortFile()
-    with patch("builtins.open", return_value=fake):
-        DevPortBackend("/dev/port").write(0xCE, 0xAB)
+    with _port_only(fake):
+        assert _devport(tmp_path).read(0x07) == 0x55
+
+
+def test_devport_writes_a_register_through_the_handshake(tmp_path):
+    fake = FakePortFile()
+    with _port_only(fake):
+        _devport(tmp_path).write(0xCE, 0xAB)
     assert fake.regs[0xCE] == 0xAB
 
 
-def test_devport_times_out_when_the_ec_never_clears_ibf():
+def test_devport_times_out_when_the_ec_never_clears_ibf(tmp_path):
     class StuckFile(FakePortFile):
         def read(self, n=1):
             if self.pos == DevPortBackend.CMD:
                 return bytes([DevPortBackend.IBF])
             return super().read(n)
 
-    backend = DevPortBackend("/dev/port")
+    backend = _devport(tmp_path)
     backend._SPINS = 100
-    with patch("builtins.open", return_value=StuckFile()):
+    with _port_only(StuckFile()):
         with pytest.raises(EcError, match="timeout"):
             backend.read(0x07)
 
@@ -311,3 +325,23 @@ def test_dev_port_under_secure_boot_says_why_instead_of_failing_on_open(tmp_path
     b = DevPortBackend(str(tmp_path / "port"), _lockdown(tmp_path, active=True))
     reason = b.unwritable_reason() or ""
     assert "Secure Boot" in reason and "acpi_ec" in reason, reason
+
+
+def test_dev_port_under_secure_boot_does_not_claim_reads_still_work(tmp_path):
+    """Lockdown blocks /dev/port completely, reads included. The ec_sys
+    sentence ("the EC can only be read") would tell a Fedora user that
+    temperatures work while none ever arrive."""
+    b = DevPortBackend(str(tmp_path / "port"), _lockdown(tmp_path, active=True))
+    assert "only be read" not in (b.unwritable_reason() or "")
+
+
+def test_dev_port_under_secure_boot_refuses_in_words_not_errno(tmp_path):
+    """Fail with the sentence before opening /dev/port, instead of handing the
+    kernel's "[Errno 1] Operation not permitted" to the user."""
+    port = tmp_path / "port"
+    port.write_bytes(bytes(256))
+    b = DevPortBackend(str(port), _lockdown(tmp_path, active=True))
+    with pytest.raises(EcNotWritable, match="Secure Boot"):
+        b.write(0x10, 0xAB)
+    with pytest.raises(EcError, match="Secure Boot"):
+        b.read(0x07)

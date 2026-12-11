@@ -43,8 +43,9 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--fan", type=int, choices=(1, 2), required=True)
     args = parser.parse_args()
-    # The daemon's own backend choice: ec_sys if loaded, /dev/port only if
-    # not. Creating it touches no hardware; the checks come first.
+    # The daemon's own backend choice: /dev/ec if acpi_ec is installed,
+    # else ec_sys if loaded, /dev/port only if neither.
+    # Creating it touches no hardware; the checks come first.
     ec = EmbeddedController()
     reason = guard.refusal() or ec.unwritable_reason()
     if reason:
